@@ -36,10 +36,12 @@ jobs:
 
       - name: Test workerd-server (cluster + cluster_ws)
         run: |
+          unset ANDROID_HOME ANDROID_SDK_ROOT
           bazelisk test //src/workerd/server/server:workerd-server_test --test_output=errors
 
       - name: Build workerd binary
         run: |
+          unset ANDROID_HOME ANDROID_SDK_ROOT
           bazelisk build //src/workerd/server:workerd
           mkdir -p dist
           cp bazel-bin/src/workerd/server/workerd "dist/workerd-linux-${{ matrix.arch }}"
