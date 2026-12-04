@@ -17,6 +17,7 @@ pub mod bindings;
 pub mod bridge;
 pub mod channels;
 pub mod cluster;
+pub mod cluster_ws;
 pub mod config;
 pub mod cron;
 pub mod entry;

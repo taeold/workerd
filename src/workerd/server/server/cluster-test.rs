@@ -205,3 +205,64 @@ fn a_fenced_instance_exits_while_its_lease_holds() {
     assert_eq!(fence_log_wait(ms(5)), None);
     assert_eq!(fence_log_wait(Duration::ZERO), None);
 }
+
+#[test]
+fn ws_advertise_urls_normalize_and_preserve_bound_port() {
+    assert_eq!(
+        with_bound_port("ws://127.0.0.1:0/cluster/v1", 7123),
+        "ws://127.0.0.1:7123/cluster/v1"
+    );
+    assert_eq!(
+        cluster_ws::normalize_ws_advertise("wss://node1.vercel.run", None).unwrap(),
+        "wss://node1.vercel.run/cluster/v1"
+    );
+    let ep = cluster_ws::parse_ws_endpoint("wss://node1.vercel.run/cluster/v1").unwrap();
+    assert!(ep.tls);
+    assert_eq!(ep.host, "node1.vercel.run");
+    assert_eq!(ep.port, 443);
+    assert_eq!(ep.path, "/cluster/v1");
+}
+
+#[test]
+fn ws_byte_stream_roundtrips_over_handshake() {
+    let rt = runtime();
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}/cluster/v1");
+        let ep = cluster_ws::parse_ws_endpoint(&url).unwrap();
+        let now = 1_000_000;
+        let mac = keyed(b"key");
+        let auth = connect_auth(&mac, A, &url, now, "ws-nonce-1").unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let head = cluster_ws::read_http_head(&mut s).await.unwrap();
+            let req = cluster_ws::parse_upgrade_request(&head, AUTH_HEADER).unwrap();
+            assert_eq!(req.path, "/cluster/v1");
+            assert_eq!(req.auth.as_deref(), Some(auth.as_str()));
+            cluster_ws::write_server_upgrade(&mut s, &req.key)
+                .await
+                .unwrap();
+            let mut ws = cluster_ws::WsByteStream::server(s);
+            let mut got = vec![0u8; 100_000];
+            ws.read_exact(&mut got).await.unwrap();
+            ws.write_all(&got).await.unwrap();
+            ws.shutdown().await.unwrap();
+            got
+        });
+
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth_c = connect_auth(&mac, A, &url, now, "ws-nonce-1").unwrap();
+        cluster_ws::client_handshake(&mut c, &ep, AUTH_HEADER, &auth_c)
+            .await
+            .unwrap();
+        let mut ws = cluster_ws::WsByteStream::client(c);
+        let payload: Vec<u8> = (0..100_000).map(|i| (i * 17 % 251) as u8).collect();
+        ws.write_all(&payload).await.unwrap();
+        let mut echoed = Vec::new();
+        ws.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        assert_eq!(server.await.unwrap(), payload);
+    });
+}

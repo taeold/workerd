@@ -20,6 +20,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::rc::Weak;
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use cluster::Cluster;
@@ -59,6 +61,7 @@ use crate::channels::RequestMetadata;
 use crate::channels::TokenUsage;
 use crate::channels::WorkerInterface;
 use crate::channels::attach;
+use crate::cluster_ws;
 use crate::config::Factory;
 use crate::services::header_table;
 use crate::services::not_transferable;
@@ -301,8 +304,24 @@ fn addresses(
     let address = address.map_or_else(|| text(conf.get_address()), |a| Ok(a.to_owned()))?;
     refuse_public(conf, &address)?;
     let advertise = match advertise {
-        Some(advertise) => Some(advertise.to_owned()),
-        None if conf.has_advertise() => Some(text(conf.get_advertise())?),
+        Some(advertise) => {
+            if cluster_ws::is_ws_address(advertise) {
+                Some(
+                    cluster_ws::normalize_ws_advertise(advertise, None)
+                        .map_err(|e| kj::failed!("{e}"))?,
+                )
+            } else {
+                Some(advertise.to_owned())
+            }
+        }
+        None if conf.has_advertise() => {
+            let adv = text(conf.get_advertise())?;
+            if cluster_ws::is_ws_address(&adv) {
+                Some(cluster_ws::normalize_ws_advertise(&adv, None).map_err(|e| kj::failed!("{e}"))?)
+            } else {
+                Some(adv)
+            }
+        }
         None => None,
     };
     match &advertise {
@@ -340,6 +359,10 @@ pub async fn bind(
 
 /// `advertise` with a port of 0 replaced by `port`, the one bound; any other address as it is.
 fn with_bound_port(advertise: &str, port: u16) -> String {
+    if cluster_ws::is_ws_address(advertise) {
+        return cluster_ws::normalize_ws_advertise(advertise, Some(port))
+            .unwrap_or_else(|_| advertise.to_owned());
+    }
     match advertise.rsplit_once(':') {
         Some((host, "0")) => format!("{host}:{port}"),
         _ => advertise.to_owned(),
@@ -360,15 +383,32 @@ fn wildcard(address: &str) -> crate::Error {
     )
 }
 
-/// Fails for an `address` that is a public IP, unless the config allows it.
+/// Fails for an `address` that is a public IP, unless the config allows it or it uses `wss://`.
 fn refuse_public(conf: cluster_config::Reader<'_>, address: &str) -> Result<()> {
+    if cluster_ws::is_ws_address(address) {
+        let ep = cluster_ws::parse_ws_endpoint(address).map_err(|e| kj::failed!("{e}"))?;
+        if ep.tls {
+            return Ok(());
+        }
+        let host = ep.host.trim_matches(|c| c == '[' || c == ']');
+        if let Ok(ip) = host.parse::<std::net::IpAddr>()
+            && is_public(ip)
+            && !conf.get_unsafe_public_address()
+        {
+            return Err(kj::failed!(
+                "cluster address {address} is unencrypted ws:// on public IP {ip}: \
+                 use wss://, a private network, or set cluster.unsafePublicAddress"
+            ));
+        }
+        return Ok(());
+    }
     let Ok(ip) = address.parse::<std::net::SocketAddr>().map(|a| a.ip()) else {
         return Ok(());
     };
     if is_public(ip) && !conf.get_unsafe_public_address() {
         return Err(kj::failed!(
             "cluster address {ip} is public, and traffic between instances is not encrypted: \
-             use a private network (a VPC, WireGuard, Tailscale), or set \
+             use a private network (a VPC, WireGuard, Tailscale), wss://, or set \
              cluster.unsafePublicAddress"
         ));
     }
@@ -792,10 +832,10 @@ impl ClusterNode {
             let tunnel = tokio::time::timeout(TUNNEL_TIMEOUT, tunnel(&cluster, &node, &address));
             let stream = tunnel
                 .await
-                .map_err(|_| "no answer to CONNECT".to_owned())?
+                .map_err(|_| "no answer to cluster handshake".to_owned())?
                 .map_err(|e| e.to_string())?;
             let session = Rc::new(RpcConnection {
-                client: ffi::new_rpc_client(factory.raw(), Dialed::from(stream).into_kj()),
+                client: ffi::new_rpc_client(factory.raw(), stream),
                 down: Rc::default(),
             });
             let watched = Rc::clone(&session);
@@ -810,13 +850,49 @@ impl ClusterNode {
     }
 }
 
+static WS_TLS_CONFIG: LazyLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
+    LazyLock::new(|| {
+        kj_hyper::tls::client_config(&kj_hyper::tls::TlsOptions {
+            trust_browser_cas: true,
+            ..Default::default()
+        })
+        .map_err(|e| e.description().to_owned())
+    });
+
 /// A tunnel to instance `node` at `address`, refused by anything else there.
-async fn tunnel(cluster: &Cluster, node: &str, address: &str) -> std::io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(address).await?;
-    stream.set_nodelay(true)?;
+/// Supports both raw TCP HTTP `CONNECT` (`host:port`) and RFC 6455 WebSocket upgrades
+/// (`ws://` or `wss://`).
+async fn tunnel(
+    cluster: &Cluster,
+    node: &str,
+    address: &str,
+) -> std::io::Result<KjOwn<kj::io::ffi::AsyncIoStream>> {
     let ms = cluster::now_ms();
     let nonce = cluster::hex(&rand::random::<[u8; 16]>());
     let auth = connect_auth(&|data| cluster.mac(data), node, address, ms, &nonce)?;
+
+    if cluster_ws::is_ws_address(address) {
+        let endpoint = cluster_ws::parse_ws_endpoint(address).map_err(std::io::Error::other)?;
+        let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
+        tcp.set_nodelay(true)?;
+        let hangup = kj_rs_io::when_write_disconnected(&tcp)
+            .err_into()
+            .boxed()
+            .shared();
+        let mut io = Dialed::with_hangup(tcp, futures::future::pending().boxed());
+        if endpoint.tls {
+            let tls_cfg = WS_TLS_CONFIG
+                .as_ref()
+                .map_err(|e| std::io::Error::other(e.clone()))?;
+            io = io.tls(Arc::clone(tls_cfg), &endpoint.host).await?;
+        }
+        cluster_ws::client_handshake(&mut io, &endpoint, AUTH_HEADER, &auth).await?;
+        let ws = cluster_ws::WsByteStream::client(io);
+        return Ok(kj_hyper::into_kj_stream_with(ws, Some(hangup)));
+    }
+
+    let mut stream = TcpStream::connect(address).await?;
+    stream.set_nodelay(true)?;
     let auth = format!("{AUTH_HEADER}: {auth}");
     let request = format!("CONNECT cluster:1 HTTP/1.1\r\nhost: cluster:1\r\n{auth}\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
@@ -832,7 +908,7 @@ async fn tunnel(cluster: &Cluster, node: &str, address: &str) -> std::io::Result
         let status = String::from_utf8_lossy(head.split(|&b| b == b'\r').next().unwrap_or(&[]));
         return Err(std::io::Error::other(format!("refused: {status}")));
     }
-    Ok(stream)
+    Ok(Dialed::from(stream).into_kj())
 }
 
 /// A service on a peer (`ClusterNode::peer_service`).
@@ -934,6 +1010,8 @@ impl RpcConnection {
 pub async fn serve(listener: TcpListener, node: Rc<ClusterNode>) {
     let settings = Rc::new(ServerSettings::default());
     let shutdown = Rc::new(Shutdown::new());
+    let ws_prefix = format!("GET {} ", cluster_ws::expected_ws_path(&node.advertise));
+    let ws_prefix_q = format!("GET {}?", cluster_ws::expected_ws_path(&node.advertise));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
@@ -942,12 +1020,24 @@ pub async fn serve(listener: TcpListener, node: Rc<ClusterNode>) {
         let hangup = kj_rs_io::when_write_disconnected(&stream)
             .err_into()
             .boxed();
-        let handler: Rc<dyn Handler> = Rc::new(PeerConnection {
-            node: Rc::clone(&node),
-        });
+        let peer_node = Rc::clone(&node);
         let (settings, shutdown) = (Rc::clone(&settings), Rc::clone(&shutdown));
+        let (ws_prefix, ws_prefix_q) = (ws_prefix.clone(), ws_prefix_q.clone());
         let factory = Rc::clone(&node.factory);
         node.factory.spawn_detached(async move {
+            let mut peek_buf = [0u8; 128];
+            let is_ws = matches!(
+                tokio::time::timeout(TUNNEL_TIMEOUT, stream.peek(&mut peek_buf)).await,
+                Ok(Ok(n)) if peek_buf[..n].starts_with(ws_prefix.as_bytes())
+                    || peek_buf[..n].starts_with(ws_prefix_q.as_bytes())
+            );
+            if is_ws {
+                if let Err(e) = accept_ws(stream, hangup.shared(), peer_node).await {
+                    tracing::warn!("cluster WebSocket connection failed: {}", e.description());
+                }
+                return;
+            }
+            let handler: Rc<dyn Handler> = Rc::new(PeerConnection { node: peer_node });
             let table = header_table(&factory);
             if let Err(e) = kj_hyper::server::serve_connection(
                 stream, hangup, table, settings, handler, &shutdown,
@@ -958,6 +1048,69 @@ pub async fn serve(listener: TcpListener, node: Rc<ClusterNode>) {
             }
         });
     }
+}
+
+async fn accept_ws(
+    mut stream: TcpStream,
+    hangup: Shared<kj_hyper::Hangup>,
+    node: Rc<ClusterNode>,
+) -> Result<()> {
+    let head = match tokio::time::timeout(TUNNEL_TIMEOUT, cluster_ws::read_http_head(&mut stream))
+        .await
+    {
+        Ok(Ok(head)) => head,
+        Ok(Err(e)) => return Err(kj::failed!("cluster WebSocket handshake: {e}")),
+        Err(_) => return Err(kj::failed!("cluster WebSocket handshake timed out")),
+    };
+    let req = match cluster_ws::parse_upgrade_request(&head, AUTH_HEADER) {
+        Ok(req) => req,
+        Err((status, reason)) => {
+            let _ = cluster_ws::write_http_error(&mut stream, status, reason).await;
+            return Ok(());
+        }
+    };
+    let peer = PeerConnection {
+        node: Rc::clone(&node),
+    };
+    if let Err(e) = peer.verify(req.auth.as_deref().map(str::as_bytes)) {
+        tracing::warn!("cluster WebSocket refused: {}", e.description());
+        let _ = cluster_ws::write_http_error(&mut stream, 403, "Forbidden").await;
+        return Ok(());
+    }
+    if node.refusing_peers.is_set() {
+        let _ = cluster_ws::write_http_error(&mut stream, 503, "Service Unavailable").await;
+        return Ok(());
+    }
+    cluster_ws::write_server_upgrade(&mut stream, &req.key)
+        .await
+        .map_err(|e| kj::failed!("cluster WebSocket 101 write failed: {e}"))?;
+    let ws = cluster_ws::WsByteStream::server(stream);
+    accept_peer_stream(&node, kj_hyper::into_kj_stream_with(ws, Some(hangup))).await
+}
+
+async fn accept_peer_stream(
+    node: &Rc<ClusterNode>,
+    stream: KjOwn<kj::io::ffi::AsyncIoStream>,
+) -> Result<()> {
+    let _open = node.peer_sessions.add();
+    let requests = Rc::<Count>::default();
+    let session = Box::new(PeerSession {
+        requests: Rc::clone(&requests),
+    });
+    // Closes once the instance stops its peers' sessions and no request started on this one
+    // is in flight.
+    let refusing = Rc::clone(&node.refusing_peers);
+    let closing = Box::new(ResultTask(
+        async move {
+            refusing.wait().await;
+            requests.none().await;
+            Err(moved("this instance stopped"))
+        }
+        .boxed_local(),
+    ));
+    // A peer holds the cluster key, so it reaches the clustered objects here.
+    let factory = node.factory.raw();
+    Ok(ffi::factory_accept_cluster_peer(factory, stream, session, closing).await?)
 }
 
 struct PeerConnection {
@@ -1024,26 +1177,8 @@ impl Handler for PeerConnection {
             connect.reject(503, "Service Unavailable", headers, Some(0))?;
             return Ok(());
         }
-        let _open = node.peer_sessions.add();
         let tunnel = connect.accept(200, "OK", HeadersRef::from(&empty))?;
-        let requests = Rc::<Count>::default();
-        let session = Box::new(PeerSession {
-            requests: Rc::clone(&requests),
-        });
-        // Closes once the instance stops its peers' sessions and no request started on this one
-        // is in flight.
-        let refusing = Rc::clone(&node.refusing_peers);
-        let closing = Box::new(ResultTask(
-            async move {
-                refusing.wait().await;
-                requests.none().await;
-                Err(moved("this instance stopped"))
-            }
-            .boxed_local(),
-        ));
-        // A peer holds the cluster key, so it reaches the clustered objects here.
-        let factory = node.factory.raw();
-        Ok(ffi::factory_accept_cluster_peer(factory, tunnel.into_kj(), session, closing).await?)
+        accept_peer_stream(node, tunnel.into_kj()).await
     }
 }
 

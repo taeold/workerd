@@ -1,0 +1,63 @@
+name: Build Patched workerd (ws/wss cluster)
+
+on:
+  push:
+    branches:
+      - feat/cluster-ws-transport
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Architectures to build (x64, arm64, or both)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - x64
+          - arm64
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    if: ${{ github.event_name == 'push' || inputs.arch == 'both' || inputs.arch == matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Install bazelisk
+        run: |
+          if ! command -v bazelisk >/dev/null 2>&1; then
+            ARCH_BIN="${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}"
+            sudo curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-${ARCH_BIN}" -o /usr/local/bin/bazelisk
+            sudo chmod +x /usr/local/bin/bazelisk
+          fi
+
+      - name: Test workerd-server (cluster + cluster_ws)
+        run: |
+          bazelisk test //src/workerd/server/server:workerd-server_test --test_output=errors
+
+      - name: Build workerd binary
+        run: |
+          bazelisk build //src/workerd/server:workerd
+          mkdir -p dist
+          cp bazel-bin/src/workerd/server/workerd "dist/workerd-linux-${{ matrix.arch }}"
+          chmod +x "dist/workerd-linux-${{ matrix.arch }}"
+          ls -lh "dist/workerd-linux-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workerd-linux-${{ matrix.arch }}
+          path: dist/workerd-linux-${{ matrix.arch }}
