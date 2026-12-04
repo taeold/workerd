@@ -5,16 +5,6 @@ on:
     branches:
       - feat/cluster-ws-transport
   workflow_dispatch:
-    inputs:
-      arch:
-        description: "Architectures to build (x64, arm64, or both)"
-        required: true
-        default: "both"
-        type: choice
-        options:
-          - both
-          - x64
-          - arm64
 
 jobs:
   build:
@@ -26,7 +16,6 @@ jobs:
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
-    if: ${{ github.event_name == 'push' || inputs.arch == 'both' || inputs.arch == matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:
