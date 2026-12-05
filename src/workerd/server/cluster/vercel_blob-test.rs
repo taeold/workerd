@@ -323,7 +323,7 @@ fn fake_vercel_blob_end_to_end_and_conditional_writes() {
 fn retry_after_503_turns_guard_refusal_into_outcome_unknown() {
     runtime().block_on(async {
         let server = Server::serving(|_req, attempt| {
-            if attempt == 0 {
+            if attempt == 1 {
                 reply(503, "busy")
             } else {
                 reply_with(

@@ -395,7 +395,7 @@ each instance's disk service `do-storage`, keyed by deployment name and
 class, so deploying under another name starts with empty objects.
 
 Options:
-      --bucket <url>                 s3://, gs://, or vercel-blob://<id>[/<prefix>]
+      --bucket <url>                 s3://, gs://, or vercel-blob:// url
       --name <name>                  Deployment name; default: the config's
       --endpoint <url>               s3:// endpoint; default AWS_ENDPOINT_URL
       --region <region>              s3:// region; AWS_REGION, or us-east-1
