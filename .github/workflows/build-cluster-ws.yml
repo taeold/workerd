@@ -34,10 +34,10 @@ jobs:
             sudo chmod +x /usr/local/bin/bazelisk
           fi
 
-      - name: Test workerd-server (cluster + cluster_ws)
+      - name: Test cluster, cli, and workerd-server
         run: |
           unset ANDROID_HOME ANDROID_SDK_ROOT
-          bazelisk test //src/workerd/server/server:workerd-server_test --test_output=errors
+          bazelisk test //src/workerd/server/cluster:cluster_test //src/workerd/server/cli:cli_test //src/workerd/server/server:workerd-server_test --test_output=errors
 
       - name: Build workerd binary
         run: |

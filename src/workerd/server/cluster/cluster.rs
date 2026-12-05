@@ -47,6 +47,7 @@ use crate::leader::Leaders;
 use crate::leadership::Led;
 use crate::namespace_hash;
 use crate::s3::S3;
+use crate::vercel_blob::VercelBlob;
 
 /// The bucket layout's version, the last element of every key's prefix.
 const FORMAT: &str = "v1";
@@ -590,9 +591,13 @@ pub fn open_bucket(url: &str, options: &[String]) -> Result<Bucket> {
         let (gcs, prefix) = Gcs::new(url, &options)?;
         return Ok(Bucket::new(gcs, &format!("{prefix}/{FORMAT}")));
     }
+    if url.starts_with("vercel-blob://") {
+        let (blob, prefix) = VercelBlob::new(url, &options)?;
+        return Ok(Bucket::new(blob, &format!("{prefix}/{FORMAT}")));
+    }
     if !url.starts_with("s3://") {
         return Err(Error::Config(format!(
-            "{url}: expected s3://<bucket>/<prefix> or gs://<bucket>/<prefix>"
+            "{url}: expected s3://<bucket>/<prefix>, gs://<bucket>/<prefix>, or vercel-blob://<store-id>/<prefix>"
         )));
     }
     let (s3, prefix) = S3::new(url, &options)?;

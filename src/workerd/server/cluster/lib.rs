@@ -63,6 +63,7 @@ mod log_tests;
 mod refresh;
 mod registry;
 pub mod s3;
+pub mod vercel_blob;
 
 pub use alarms::Adopted;
 pub use bucket::Body;

@@ -792,7 +792,7 @@ fn listing_page(
 
 /// How far this clock is outside the bucket's, from a response's `Date`
 /// header, for a request sent at `sent` and answered at `received`.
-fn skew_ms(sent: SystemTime, received: SystemTime, date: &str) -> Option<i64> {
+pub(crate) fn skew_ms(sent: SystemTime, received: SystemTime, date: &str) -> Option<i64> {
     let date = http_date_ms(date)?;
     // The bucket stamped the header, in whole seconds, between the send and
     // the answer: this clock is off only by what lies outside that window.
@@ -892,7 +892,7 @@ fn reading<D: Dialect>() -> Vec<(String, String)> {
 }
 
 /// An `ETag` without its quotes.
-fn unquote(etag: &str) -> String {
+pub(crate) fn unquote(etag: &str) -> String {
     etag.trim_matches('"').to_owned()
 }
 
