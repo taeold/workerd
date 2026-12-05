@@ -285,9 +285,9 @@ fn fake_vercel_blob_end_to_end_and_conditional_writes() {
             .unwrap();
 
         // 0-byte alarm marker write + read + list + folded prefixes + idempotent delete
-        bucket.put("alarms/n1/t1/a1", Vec::new()).await.unwrap();
+        bucket.put("alarms/n1/t1/a1", Vec::new(), &[]).await.unwrap();
         bucket
-            .put("nodes/n1.json", b"{\"ok\":true}".to_vec())
+            .put("nodes/n1.json", b"{\"ok\":true}".to_vec(), &[])
             .await
             .unwrap();
         let (zero, _) = bucket.get("alarms/n1/t1/a1").await.unwrap().unwrap();
